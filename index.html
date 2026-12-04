@@ -383,27 +383,17 @@
   .lyrics-content strong{ font-weight:700; color:var(--ink); }
   .lyrics-content em{ font-style:italic; color:var(--ink-dim); }
 
-  /* Custom cursor — a small dot that inverts (mix-blend-mode:difference) against
-     whatever is beneath it, so it reads white on dark and black on light automatically.
-     Desktop/mouse only; untouched on touch devices. Purely additive.
-     Tuned for a subtler, snappier feel: smaller base size, smaller hover growth,
-     and a quicker size transition so the scale-up doesn't lag behind the pointer. */
+  /* Custom cursor — a small dot, drawn by the operating system from an inline
+     SVG, so it moves with the real pointer with no page-side delay. White with
+     a thin dark rim to stay visible on dark and light. Desktop/mouse only. */
   @media (hover: hover) and (pointer: fine){
-    * { cursor:none !important; }
-  }
-  #custom-cursor{
-    position:fixed; top:0; left:0; width:10px; height:10px;
-    border-radius:50%; background:#fff; mix-blend-mode:difference;
-    pointer-events:none; z-index:9999; will-change:transform;
-    transition:width .15s ease, height .15s ease, opacity .15s ease;
-  }
-  @media (hover: none), (pointer: coarse){
-    #custom-cursor{ display:none !important; }
+    * { cursor:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12'%3E%3Ccircle cx='6' cy='6' r='5' fill='%23fff' fill-opacity='1' stroke='%23000' stroke-opacity='.55' stroke-width='1'/%3E%3C/svg%3E") 6 6, auto !important; }
+    :is(button, a, .card, .disc-card, .halo-ring, .video-btn, .lyrics-btn, .share-btn, .reel-row, .reel-direction-btn, .search-result, .lightbox-nav),
+    :is(button, a, .card, .disc-card, .halo-ring, .video-btn, .lyrics-btn, .share-btn, .reel-row, .reel-direction-btn, .search-result, .lightbox-nav) * { cursor:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='20'%3E%3Ccircle cx='10' cy='10' r='9' fill='%23fff' fill-opacity='0.8' stroke='%23000' stroke-opacity='.55' stroke-width='1'/%3E%3C/svg%3E") 10 10, pointer !important; }
   }
 </style>
 </head>
 <body>
-<div id="custom-cursor"></div>
 <div class="atmosphere" id="atmosphere">
 
   <!-- ANTELIA · 7 · Resonance / Spectrum / Light — the only multicolor layer -->
@@ -750,16 +740,27 @@ function youtubeEmbedUrl(url){
 
 async function driveList(parentId){
   const q = encodeURIComponent("'" + parentId + "' in parents and trashed = false");
-  const url = 'https://www.googleapis.com/drive/v3/files?q=' + q +
-    '&orderBy=name&fields=files(id,name,mimeType)&pageSize=300&key=' + API_KEY;
-  const res = await fetch(url);
-  if (!res.ok){
-    const err = await res.json().catch(() => ({}));
-    throw new Error('Drive API error: ' + (err.error?.message || res.status));
-  }
-  const data = await res.json();
-  return data.files || [];
+  const base = 'https://www.googleapis.com/drive/v3/files?q=' + q +
+    '&orderBy=name&fields=nextPageToken,files(id,name,mimeType)&pageSize=300&key=' + API_KEY;
+  const files = [];
+  let pageToken = '';
+  do {
+    const res = await fetch(base + (pageToken ? '&pageToken=' + encodeURIComponent(pageToken) : ''));
+    if (!res.ok){
+      const err = await res.json().catch(() => ({}));
+      throw new Error('Drive API error: ' + (err.error?.message || res.status));
+    }
+    const data = await res.json();
+    files.push(...(data.files || []));
+    pageToken = data.nextPageToken || '';
+  } while (pageToken);
+  // NFC: names uploaded from macOS can arrive with decomposed accents.
+  return files.map(f => ({ ...f, name: f.name.normalize('NFC') }));
 }
+
+// Counts every Drive read that failed. getCatalog() compares it before and
+// after a build, so an incomplete catalog is shown but never cached.
+let driveFailures = 0;
 
 function isFolder(f){ return f.mimeType === 'application/vnd.google-apps.folder'; }
 function isAudio(f){ return f.mimeType === 'audio/mpeg' || /\.mp3$/i.test(f.name); }
@@ -803,6 +804,7 @@ async function mapLimit(items, limit, fn){
         results[current] = await fn(items[current], current);
       } catch(e){
         console.error('mapLimit item failed:', items[current] && items[current].name, e);
+        driveFailures++;
         results[current] = null;
       }
     }
@@ -837,11 +839,12 @@ async function fetchVideoMap(folderContents){
   if (!vidFile) return {};
   try {
     const res = await fetch('https://www.googleapis.com/drive/v3/files/' + vidFile.id + '?alt=media&key=' + API_KEY);
-    if (!res.ok) return {};
+    if (!res.ok){ driveFailures++; return {}; }
     const text = await res.text();
-    return parseVideoText(text);
+    return parseVideoText(text.normalize('NFC'));
   } catch(e){
     console.error('Failed to load VID file', e);
+    driveFailures++;
     return {};
   }
 }
@@ -850,7 +853,8 @@ function attachVideos(tracks, videoMap){
   return tracks.map(t => ({ ...t, videos: videoMap[t.title.toLowerCase()] || [] }));
 }
 
-function parseLyricsText(text){
+function parseLyricsText(text, trackTitles){
+  const known = new Set(trackTitles.map(t => t.trim().toLowerCase()));
   const lines = text.split(/\r?\n/);
   const map = {};
   const headerRe = /^\d+\.\s*(.*)$/;
@@ -866,9 +870,12 @@ function parseLyricsText(text){
 
   lines.forEach(rawLine => {
     const m = rawLine.match(headerRe);
-    if (m){
+    const name = m ? m[1].replace(/\.mp3$/i, '').trim().toLowerCase() : null;
+    // A numbered line starts a song only if it names a track of this release,
+    // so a verse such as "1999. ..." stays inside its lyrics.
+    if (m && known.has(name)){
       flush();
-      currentKey = m[1].replace(/\.mp3$/i, '').trim().toLowerCase();
+      currentKey = name;
       currentLines = [];
     } else if (currentKey !== null){
       if (currentLines.length === 0 && rawLine.trim().toLowerCase() === currentKey){
@@ -881,16 +888,17 @@ function parseLyricsText(text){
   return map;
 }
 
-async function fetchLyricsMap(folderContents){
+async function fetchLyricsMap(folderContents, tracks){
   const lyrFile = folderContents.find(f => f.name && f.name.toLowerCase() === 'lyr');
   if (!lyrFile) return {};
   try {
     const res = await fetch('https://www.googleapis.com/drive/v3/files/' + lyrFile.id + '?alt=media&key=' + API_KEY);
-    if (!res.ok) return {};
+    if (!res.ok){ driveFailures++; return {}; }
     const text = await res.text();
-    return parseLyricsText(text);
+    return parseLyricsText(text.normalize('NFC'), tracks.map(t => t.title));
   } catch(e){
     console.error('Failed to load LYR file', e);
+    driveFailures++;
     return {};
   }
 }
@@ -924,7 +932,7 @@ async function buildAlbum(folder){
       const subCoverFiles = subCoverFolderContents.filter(isImage);
       ({ cover: discCover, images: discImages } = buildCoverSet(subCoverFiles));
       const subVideoMap = await fetchVideoMap(subCoverFolderContents);
-      const subLyricsMap = await fetchLyricsMap(subCoverFolderContents);
+      const subLyricsMap = await fetchLyricsMap(subCoverFolderContents, tracks);
       const releaseVideos = subVideoMap['release'] || [];
       const tracksWithExtras = attachLyrics(attachVideos(tracks, subVideoMap), subLyricsMap);
       return { name: sub.name, cover: discCover, images: discImages, tracks: tracksWithExtras, releaseVideos };
@@ -940,7 +948,7 @@ async function buildAlbum(folder){
   const coverFiles = coverFolderContents.filter(isImage);
   ({ cover, images } = buildCoverSet(coverFiles));
   const videoMap = await fetchVideoMap(coverFolderContents);
-  const lyricsMap = await fetchLyricsMap(coverFolderContents);
+  const lyricsMap = await fetchLyricsMap(coverFolderContents, directTracks);
   const releaseVideos = videoMap['release'] || [];
   const tracksWithVideo = attachLyrics(attachVideos(directTracks, videoMap), lyricsMap);
   return { title, date, cover, images, tracks: tracksWithVideo, multiDisc: false, discs: [{ name: title, cover, images, tracks: tracksWithVideo, releaseVideos }] };
@@ -961,12 +969,13 @@ async function buildCatalog(){
     });
 
     const catObj = {};
-    categoryResults.forEach((c) => { catObj[c.id] = { label: c.label, items: c.items }; });
+    categoryResults.filter(Boolean).forEach((c) => { catObj[c.id] = { label: c.label, items: c.items }; });
     return { id: proj.id, label: proj.name, categories: catObj };
   });
 
   const catalog = {};
-  projectResults.forEach((p) => { catalog[p.id] = { label: p.label, categories: p.categories }; });
+  projectResults.filter(Boolean).forEach((p) => { catalog[p.id] = { label: p.label, categories: p.categories }; });
+  if (projectFolders.length && !Object.keys(catalog).length) throw new Error('Drive did not return any project. Try again.');
   return catalog;
 }
 
@@ -979,7 +988,9 @@ async function getCatalog(forceRefresh){
       }
     } catch(e){}
   }
+  const failuresBefore = driveFailures;
   const data = await buildCatalog();
+  if (driveFailures !== failuresBefore) return data; // incomplete: show it, don't cache it
   try {
     localStorage.setItem(CACHE_KEY, JSON.stringify({ time: Date.now(), data }));
   } catch(e){}
@@ -1089,7 +1100,11 @@ function renderCategories(){
 
 function renderMain(){
   main.innerHTML = '';
-  if (!state.project || !state.category) return;
+  if (!state.project || !state.category){
+    countLabel.textContent = '';
+    main.innerHTML = '<div class="state-msg">Nothing could be loaded here. Try Retune.</div>';
+    return;
+  }
   if (state.album){
     renderAlbumView(state.album);
     countLabel.textContent = '';
@@ -1238,7 +1253,10 @@ function renderAlbumView(album){
   currentDisc.tracks.forEach((tr, i) => {
     const row = document.createElement('div');
     row.className = 'track';
-    row.dataset.idx = i;
+    row.dataset.id = tr.id;
+    row.setAttribute('role', 'button');
+    row.setAttribute('tabindex', '0');
+    row.setAttribute('aria-label', 'Play ' + tr.title);
     const hasVideo = tr.videos && tr.videos.length > 0;
     const hasLyrics = !!tr.lyrics;
     row.innerHTML = '<div class="n">' + String(tr.n).padStart(2, '0') + '</div><div class="t">' + tr.title + '</div>' +
@@ -1256,6 +1274,7 @@ function renderAlbumView(album){
   wrap.appendChild(trackWrap);
 
   main.appendChild(wrap);
+  highlightPlayingRow();
 }
 
 function playDiscTrack(tracks, label, idx){
@@ -1296,7 +1315,7 @@ refreshBtn.onclick = async () => {
   try {
     CATALOG = await getCatalog(true);
     invalidateSearchIndex();
-    if (!state.project || !CATALOG[state.project]) state.project = Object.keys(CATALOG)[0];
+    reconcileStateWithCatalog();
     renderAll();
     renderReel();
   } catch(e){
@@ -1305,6 +1324,26 @@ refreshBtn.onclick = async () => {
   refreshBtn.textContent = 'Retune';
   refreshBtn.disabled = false;
 };
+
+/* After Retune, what was on screen may have changed or be missing. */
+function reconcileStateWithCatalog(){
+  if (!CATALOG[state.project]){ state.project = Object.keys(CATALOG)[0]; state.category = null; state.album = null; }
+  if (!CATALOG[state.project].categories[state.category]){
+    state.category = sortedCategoryKeys(state.project)[0] || null;
+    state.album = null;
+  }
+  const same = (a, b) => a.title === b.title && a.date === b.date;
+  if (state.album){
+    const old = state.album;
+    state.album = CATALOG[state.project].categories[state.category].items.find(i => same(i, old)) || null;
+    if (!state.album || state.discIndex >= state.album.discs.length) state.discIndex = 0;
+  }
+  const playing = reelEntries[state.chronoIndex];
+  if (state.chronoMode && playing){
+    const i = buildReelEntries().findIndex(e => e.projKey === playing.projKey && same(e.item, playing.item));
+    if (i !== -1) state.chronoIndex = i;
+  }
+}
 
 /* Catalog search — flat index across every project/category, matched by
    release/track title, project name, category name, or date (typing a year
@@ -1320,7 +1359,7 @@ function stripAccents(str){
     .replace(/[ÁÀÄÂÃ]/g, 'A').replace(/[ÉÈËÊ]/g, 'E').replace(/[ÍÌÏÎ]/g, 'I')
     .replace(/[ÓÒÖÔÕ]/g, 'O').replace(/[ÚÙÜÛ]/g, 'U').replace(/Ñ/g, 'N');
 }
-function normSearch(str){ return stripAccents(str).toLowerCase(); }
+function normSearch(str){ return stripAccents(str.normalize('NFC')).toLowerCase(); }
 
 let searchIndexCache = null;
 
@@ -1390,8 +1429,9 @@ function searchCatalog(query){
 }
 
 function highlightMatch(text, query){
-  const q = query.trim();
+  const q = query.trim().normalize('NFC');
   if (!q) return text;
+  text = text.normalize('NFC');
   const normText = normSearch(text);
   const normQ = normSearch(q);
   const i = normText.indexOf(normQ);
@@ -1438,7 +1478,7 @@ function setActiveSearchRow(index){
   rows[index].classList.add('active');
   const rowTop = index * SEARCH_ROW_H;
   const rowBottom = rowTop + SEARCH_ROW_H;
-  const viewH = SEARCH_VISIBLE_ROWS * SEARCH_ROW_H;
+  const viewH = getSearchMaxVisibleRows() * SEARCH_ROW_H;
   if (rowTop < searchOffset) searchOffset = rowTop;
   else if (rowBottom > searchOffset + viewH) searchOffset = rowBottom - viewH;
   searchOffset = Math.min(searchMaxOffset, Math.max(0, searchOffset));
@@ -1647,6 +1687,7 @@ function prefetchNextTrack(){
 function loadAndPlay(){
   const track = state.queue[state.qIndex];
   if (!track) return;
+  clearTimeout(errorSkipTimer);
   if (prefetchedTrack.id === track.id && prefetchedTrack.blobUrl){
     audio.src = prefetchedTrack.blobUrl;
   } else {
@@ -1656,6 +1697,8 @@ function loadAndPlay(){
   // free — nothing still needs it.
   if (playingBlobUrl && playingBlobUrl !== audio.src){
     URL.revokeObjectURL(playingBlobUrl);
+    // Never keep a pointer to a freed URL, or replaying that track fails.
+    if (prefetchedTrack.blobUrl === playingBlobUrl) prefetchedTrack = { id: null, blobUrl: null };
   }
   playingBlobUrl = audio.src.startsWith('blob:') ? audio.src : null;
   audio.play().catch(()=>{});
@@ -1667,14 +1710,14 @@ function loadAndPlay(){
   haloRing.style.setProperty('--pct', 0);
   player.classList.add('visible');
   updatePlayIcon(true);
-  highlightPlayingRow(state.qIndex);
+  highlightPlayingRow();
   updateMediaSession(track);
   prefetchNextTrack();
 }
-function highlightPlayingRow(idx){
-  document.querySelectorAll('.track').forEach(r => r.classList.remove('playing'));
-  const row = document.querySelector('.track[data-idx="' + idx + '"]');
-  if (row) row.classList.add('playing');
+function highlightPlayingRow(){
+  // Matched by track id, so only the release that is actually playing lights up.
+  const track = state.queue[state.qIndex];
+  document.querySelectorAll('.track').forEach(r => r.classList.toggle('playing', !!track && r.dataset.id === track.id));
 }
 function updatePlayIcon(playing){
   playIcon.innerHTML = playing ? '<path d="M6 5h4v14H6zm8 0h4v14h-4z"/>' : '<path d="M8 5v14l11-7z"/>';
@@ -1684,6 +1727,8 @@ playToggle.onclick = () => {
   if (!audio.src) return;
   if (audio.paused){ audio.play(); updatePlayIcon(true); } else { audio.pause(); updatePlayIcon(false); }
 };
+audio.addEventListener('play', () => updatePlayIcon(!audio.paused));
+audio.addEventListener('pause', () => updatePlayIcon(!audio.paused));
 function goToPrevTrack(){
   if (state.qIndex > 0){ state.qIndex--; loadAndPlay(); }
   else if (state.chronoMode){ retreatChrono(); }
@@ -1692,10 +1737,21 @@ function goToNextTrack(){
   if (state.qIndex < state.queue.length - 1){ state.qIndex++; loadAndPlay(); }
   else if (state.chronoMode){ advanceChrono(); }
 }
+function findDiscForTrack(trackId){
+  for (const project of Object.values(CATALOG)){
+    for (const category of Object.values(project.categories)){
+      for (const item of category.items){
+        const disc = item.discs.find(d => d.tracks.some(t => t.id === trackId));
+        if (disc) return disc;
+      }
+    }
+  }
+  return null;
+}
 function updateMediaSession(track){
   if (!('mediaSession' in navigator)) return;
   let artwork = [];
-  const disc = state.album && state.album.discs ? state.album.discs[state.discIndex] : null;
+  const disc = findDiscForTrack(track.id);
   if (disc && disc.cover){
     artwork = [{ src: disc.cover, sizes: '512x512', type: 'image/png' }];
   }
@@ -1732,15 +1788,29 @@ audio.addEventListener('ended', () => {
     loadAndPlay();
   }
 });
+let errorSkipTimer = null;
+let errorStreak = 0; // consecutive failures, so a fully broken release can't loop forever
+audio.addEventListener('playing', () => { errorStreak = 0; });
 audio.addEventListener('error', () => {
   console.error('Audio failed to load:', audio.src);
+  errorStreak++;
+  if (!state.chronoMode && errorStreak >= state.queue.length){
+    nowAlbum.textContent = "Couldn't load this track.";
+    errorStreak = 0;
+    updatePlayIcon(false);
+    return;
+  }
   nowAlbum.textContent = "Couldn't load this track — skipping…";
-  setTimeout(() => {
+  clearTimeout(errorSkipTimer);
+  errorSkipTimer = setTimeout(() => {
     if (state.qIndex < state.queue.length - 1){
       state.qIndex++;
       loadAndPlay();
     } else if (state.chronoMode){
       advanceChrono();
+    } else {
+      state.qIndex = 0;
+      loadAndPlay();
     }
   }, 1200);
 });
@@ -2211,55 +2281,5 @@ function findReleaseFromParams(projectLabel, categoryLabel, date){
 })();
 </script>
 
-<!-- Custom cursor — isolated script, touches nothing else in the app.
-     Zero smoothing: the dot tracks the real pointer 1:1 on every mousemove
-     event, with a small hover-grow (10px -> 18px) as the only motion left. -->
-<script>
-(function(){
-  const cursor = document.getElementById('custom-cursor');
-  if (!cursor) return;
-  // The CSS already hides this cursor entirely on touch devices
-  // (`@media (hover: none), (pointer: coarse)`). Mirror that same check here
-  // so the listeners never even attach on those devices — previously they
-  // ran unconditionally forever, doing real per-frame work on an element
-  // nobody could ever see. This is the actual fix for "feels heavier on
-  // mobile": the interpolation math itself was never expensive, an infinite
-  // requestAnimationFrame loop running on hardware that will never render
-  // its result is.
-  if (!window.matchMedia('(hover: hover) and (pointer: fine)').matches) return;
-
-  // No interpolation, no requestAnimationFrame loop — the dot is placed at
-  // the real pointer position directly inside the mousemove handler, every
-  // event, with zero smoothing. Earlier versions eased toward the pointer
-  // (a "lerp") to give the dot a bit of personality, but at any smoothing
-  // factor that's a deliberate one-or-more-frame lag — which reads as a
-  // sliding/glide sensation some people find unpleasant rather than
-  // charming. This removes that sensation completely: the only motion left
-  // is the CSS transition on width/height/opacity when hovering something
-  // clickable, which is a size change, not a position lag.
-  let x = window.innerWidth / 2, y = window.innerHeight / 2;
-  let size = 10;
-
-  function place(){
-    cursor.style.transform = `translate(${x - size / 2}px, ${y - size / 2}px)`;
-  }
-
-  window.addEventListener('mousemove', e => {
-    x = e.clientX;
-    y = e.clientY;
-    place();
-  });
-
-  document.addEventListener('mouseover', e => {
-    const hovering = !!e.target.closest('button, a, .card, .disc-card, .halo-ring, .video-btn, .lyrics-btn, .share-btn, .reel-row, .reel-direction-btn, .search-result, .lightbox-nav');
-    size = hovering ? 18 : 10;
-    cursor.style.width = cursor.style.height = size + 'px';
-    cursor.style.opacity = hovering ? 0.8 : 1;
-    place();
-  });
-
-  place();
-})();
-</script>
 </body>
 </html>
