@@ -111,7 +111,7 @@ Read top to bottom, this is roughly the order things appear in `index.html`:
 | Shareable release links | `buildShareUrl()`, `shareRelease()`, `findReleaseFromParams()` |
 | Full timeline reel | `buildReelEntries()`, `renderReel()`, hover/drag physics, `playChronoFromReel()`, `advanceChrono()`, `retreatChrono()` |
 | Atmosphere (background identity) | `applyProjectAtmosphere()`, `PROJECT_BG_CLASS` — see dedicated section below |
-| Custom cursor | isolated IIFE at the very end of the file — see dedicated section below |
+| Custom cursor | CSS only, end of the `<style>` block — see dedicated section below |
 
 **A note on functions not listed above:** this table lists the entry points
 per feature, not every function in the file. Small companions follow two
@@ -213,76 +213,20 @@ if none is active yet), `Esc` closes the dropdown. Click-outside also closes it.
 
 ## Custom cursor
 
-**What it is:** a small circular dot (`#custom-cursor`) that replaces the
-native cursor on desktop/mouse, and is fully absent — not just hidden, never
-even initialized — on touch devices. It uses `mix-blend-mode:difference`
-against whatever's underneath, so it reads white on dark backgrounds and
-black on light ones automatically, with no per-element color logic needed.
+A small dot on desktop/mouse: 10px, growing to 18px over anything clickable.
+Touch devices are unaffected.
 
-**Mobile performance and the touch-device gate:** the cursor's entire IIFE
-(every listener it attaches) is gated behind one check at the very top:
+It is a **native CSS cursor** (inline SVG data URIs in the `<style>` block,
+search for `Custom cursor`), with no element and no JavaScript. Earlier
+versions moved a `<div>` from `mousemove`; even with zero smoothing it
+trailed the real pointer, because the page has to process and paint every
+move. **Don't go back to a DOM-drawn cursor** if delay matters.
 
-```js
-if (!window.matchMedia('(hover: hover) and (pointer: fine)').matches) return;
-```
+Trade-offs: no `mix-blend-mode:difference` inversion (a dark rim keeps the
+dot visible instead) and the size change is instant.
 
-This mirrors the CSS media query that already hides the cursor visually on
-touch devices, so nothing here even attaches on a phone or tablet. This
-guard predates the current implementation and matters even more now that
-there's no rAF loop to gate — see below.
-
-**How the motion works — no interpolation, no `requestAnimationFrame` loop:**
-the dot is placed at the real pointer position directly inside the
-`mousemove` handler, on every single event, with zero smoothing:
-
-```js
-window.addEventListener('mousemove', e => {
-  x = e.clientX;
-  y = e.clientY;
-  place();
-});
-```
-
-This is a deliberate rewrite, not the original design. Earlier versions
-eased the dot toward the pointer with a "lerp" factor (`pos.x += (tgt.x -
-pos.x) * K`) recalculated every animation frame — which went through several
-rounds of tuning (`0.18` → `0.45` → `0.75` → `0.90` → `0.95`, each step
-trying to make the catch-up faster) before it became clear that *any*
-nonzero smoothing, at *any* factor, is a one-or-more-frame lag by
-definition — and that lag is exactly what read as an unpleasant "sliding"
-sensation to at least one real user, no matter how close the factor got to
-`1`. There is no lerp factor that removes a lag-based effect, because the
-lag is the mechanism, not a side effect of it. The fix wasn't a better
-number — it was removing the interpolation entirely. **If the cursor is ever
-reported as feeling laggy or "sliding" again, do not reach for a tuning
-constant — check whether a lerp/rAF pattern crept back in and remove it the
-same way.**
-
-The only motion left is the CSS `.15s` transition on `width`/`height`/
-`opacity` when hovering something clickable — and that's a *size* change,
-not a position lag, which is why it doesn't reproduce the sliding complaint.
-
-**A nice side effect, not the original goal:** removing the rAF loop makes
-this implementation lighter than even the gated version that came before
-it — there's no per-frame work happening at all now, on any device, ever.
-The cursor is purely event-driven: it does nothing until the mouse actually
-moves or crosses into a hoverable element.
-
-**Hover state:** growing from `10px` to `18px` with a `.15s` CSS transition
-on `width`/`height`/`opacity`, whenever the pointer is over anything in the
-`hovering` selector list inside the IIFE. **That selector
-list is the one place you must remember to update by hand** if you add a new
-clickable component to the site — it isn't automatic, it doesn't infer
-"clickable" from `cursor:pointer` or event listeners, it's a hardcoded
-`.closest('...')` call. It currently lists: `.card`, `.disc-card`,
-`.halo-ring`, `.video-btn`, `.lyrics-btn`, `.share-btn`, `.reel-row`,
-`.reel-direction-btn`, `.search-result`, `.lightbox-nav`, plus bare `button`/`a`.
-
-**This is isolated on purpose:** the cursor script is its own IIFE at the very
-bottom of the file, touching no shared state, no `CATALOG`, no `state` object.
-It's the safest thing in the whole file to experiment with, because nothing
-else depends on it and it depends on nothing else — the only coupling is that
-hardcoded selector list and the `matchMedia` guard above.
+**Update the `:is(...)` selector list by hand** (it appears twice) when
+adding a new clickable component.
 
 ---
 
@@ -310,6 +254,7 @@ using*. They are deliberately tracked separately now:
   simply stale). If it *is* the currently-playing URL, it's left alone.
 - `loadAndPlay()` is the only place that revokes `playingBlobUrl`, and only
   once it has already confirmed `audio.src` has moved on to something else.
+  If `prefetchedTrack` still points to that URL, it is reset too.
 
 **Why this matters, concretely:** before this split existed, the moment a
 track started playing from a successful prefetch hit, `prefetchedTrack` and
@@ -342,7 +287,13 @@ Known Limits.
 
 **Playback failure resilience**: the `audio` element's native `error` event
 shows a brief inline message and auto-advances after ~1.2s — to the next
-track normally, or via `advanceChrono()` if `state.chronoMode` is active.
+track normally (back to the first one after the last), or via
+`advanceChrono()` if `state.chronoMode` is active. Choosing another track
+cancels the pending skip. Outside chrono mode, if every track in the queue
+fails in a row, it stops instead of looping.
+
+**Incomplete catalogs**: if any Drive read fails while building the catalog,
+what did load is shown but **not** cached, so the next load tries again.
 
 **Media Session**: mirrors title/artist/album/artwork to the OS lock screen,
 and wires the OS's previous/next/seek/play/pause controls to the exact same
@@ -480,7 +431,7 @@ checked and deliberately left alone — see the audit log below for the full
 reasoning on each:
 
 - **Fixed:** the search index memoization (above), the cursor's mobile
-  `matchMedia` gate (above), the prefetch blob URL lifecycle bug (above), and
+  `matchMedia` gate (since replaced by the CSS cursor), the prefetch blob URL lifecycle bug (above), and
   three DOM lookups that were repeated on every render/scroll
   (`projectInfoText`, `projectInfoToggle`, `#atmosphere`) instead of cached
   once as top-level `const`s.
@@ -559,9 +510,9 @@ Two layers stack inside `#atmosphere` (`z-index:0`, fixed, behind the whole
 | Project | Symbolic number | Concept | Color | Geometry |
 |---|---|---|---|---|
 | **Antelia** | 7 | Resonance, spectrum, light | Full rainbow (only multicolor layer) | 7 offset rings, radius decreasing, one hue per ring |
-| **Aria** | 12 | The sky, constellations | Ice blue | 12 stars + connecting edges, plus faint unconnected background stars |
+| **Aria** | 12 | The sky, constellations | Ice blue | 8 small separate asterisms, each slowly rotating, plus faint background stars |
 | **Arken** | 5 | Deep ocean, bathymetric charts, currents | Dark petroleum blue | 5 horizontal current lines, spacing loosely following φ |
-| **Manto** | 4 | Creative laboratory / research notebook | Warm gray / tan | 4 diagram clusters: axis+circle, radius+arc, curve+guide line, node graph |
+| **Manto** | 4 | Creative laboratory / research notebook | Warm gray / tan | The four elements: fire, air, water and earth triangles, each slowly rotating |
 | **Mauro Fuentes** | 1 | The author, the origin, sobriety | Neutral gray | Single central crosshair axis + minimal tick marks — the most minimal of the five, intentionally |
 
 ### Editing or adding to Atmosphere
@@ -643,8 +594,9 @@ https://youtu.be/bbbbbbbbbbb
 
 Plain text file named exactly **LYR** in the same `Cover Art` folder. Unlike
 VID, blank lines are **preserved** as real stanza breaks. A new song starts
-only when a line begins with a track number (`parseLyricsText()` looks for
-`^\d+\.`):
+only when a line begins with a track number (`^\d+\.`) **and** the name after
+it matches a track of that release (case-insensitive). A misspelled header
+is therefore read as part of the previous song:
 
 ```
 01. Destruyan Nuestras Almas.mp3
@@ -693,7 +645,7 @@ const ROOT_FOLDER_ID = 'YOUR_ROOT_FOLDER_ID';
 
 ### 3 — Deploy to GitHub Pages
 
-Upload all five files to the repo root → **Settings → Pages** → Branch `main`,
+Upload all the files (including `og-image.jpg`, the link preview image) to the repo root → **Settings → Pages** → Branch `main`,
 folder `/ (root)` → Save. If a deploy fails in the **Actions** tab with a
 generic error, it's usually a GitHub hiccup — hit **Re-run jobs** first.
 
